@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Neon Range: Quest 3S</title>
+<script src="https://aframe.io/releases/1.7.0/aframe.min.js"></script>
+<script>
+// ---------- Synth sound (Web Audio, no files) ----------
+let audio;
+function unlockAudio() {
+  audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+  if (audio.state === 'suspended') audio.resume();
+}
+['pointerdown', 'keydown'].forEach(e => window.addEventListener(e, unlockAudio));
+
+function tone(type, from, to, length, volume) {
+  if (!audio) return;
+  const t = audio.currentTime;
+  const osc = audio.createOscillator(), gain = audio.createGain();
+  osc.type = type;
+  osc.frequency.setValueAtTime(from, t);
+  osc.frequency.exponentialRampToValueAtTime(to, t + length);
+  gain.gain.setValueAtTime(volume, t);
+  gain.gain.exponentialRampToValueAtTime(0.001, t + length);
+  osc.connect(gain).connect(audio.destination);
+  osc.start(t);
+  osc.stop(t + length);
+}
+const hitSound = () => { tone('sawtooth', 880, 110, 0.25, 0.18); tone('sine', 660, 1760, 0.18, 0.25); };
+const missSound = () => tone('triangle', 180, 90, 0.08, 0.12);
+
+// ---------- Floor grid ----------
+AFRAME.registerComponent('neon-grid', {
+  init() {
+    const grid = new THREE.GridHelper(60, 60, 0x35f2ff, 0x174a78);
+    grid.position.y = 0.01;
+    this.el.setObject3D('grid', grid);
+  }
+});
+
+// ---------- Targets ----------
+const COLORS = ['#ff3d9a', '#35f2ff', '#ffd23f', '#7cff6b', '#a97bff'];
+
+function randomSpot(self) {
+  const others = [...document.querySelectorAll('.target')].filter(e => e !== self);
+  const p = new THREE.Vector3();
+  for (let i = 0; i < 40; i++) {
+    const angle = THREE.MathUtils.randFloat(-1.2, 1.2);   // about 70 degrees each side
+    const dist = THREE.MathUtils.randFloat(3.5, 6);
+    p.set(Math.sin(angle) * dist, THREE.MathUtils.randFloat(0.7, 2.4), -Math.cos(angle) * dist);
+    if (others.every(o => o.object3D.position.distanceTo(p) > 1.1)) break;
+  }
+  return p;
+}
+
+AFRAME.registerComponent('target', {
+  schema: { color: { type: 'color' } },
+  init() {
+    const mat = (opacity, extra) => new THREE.MeshBasicMaterial(
+      { color: this.data.color, transparent: true, opacity, ...extra });
+    const group = new THREE.Group();
+    const core = new THREE.Mesh(new THREE.SphereGeometry(0.18, 24, 16), mat(1));
+    const halo = new THREE.Mesh(new THREE.SphereGeometry(0.27, 24, 16),
+      mat(0.22, { blending: THREE.AdditiveBlending, depthWrite: false }));
+    this.ring = new THREE.Mesh(new THREE.TorusGeometry(0.34, 0.012, 8, 48), mat(0.9));
+    group.add(core, halo, this.ring);
+    this.el.setObject3D('mesh', group);
+    this.respawn();
+  },
+  respawn() {
+    this.el.object3D.position.copy(randomSpot(this.el));
+    this.el.object3D.scale.setScalar(0.01);
+    this.grow = 0;
+  },
+  tick(time, dt) {
+    this.grow = Math.min(1, this.grow + dt / 300);
+    this.el.object3D.scale.setScalar(Math.max(0.01, this.grow));
+    this.ring.rotation.x = time / 900;
+    this.ring.rotation.y = time / 700;
+  }
+});
+
+// ---------- Game logic ----------
+AFRAME.registerComponent('game', {
+  init() {
+    this.score = 0;
+    COLORS.forEach(color => {
+      const t = document.createElement('a-entity');
+      t.classList.add('target');
+      t.setAttribute('target', { color });
+      this.el.appendChild(t);
+    });
+
+    // Desktop testing: click a target with the mouse
+    this.el.addEventListener('loaded', () => {
+      const ray = new THREE.Raycaster(), mouse = new THREE.Vector2();
+      this.el.canvas.addEventListener('click', e => {
+        if (this.el.renderer.xr.isPresenting) return;
+        const r = this.el.canvas.getBoundingClientRect();
+        mouse.set((e.clientX - r.left) / r.width * 2 - 1, -(e.clientY - r.top) / r.height * 2 + 1);
+        ray.setFromCamera(mouse, this.el.camera);
+        const meshes = [...this.el.querySelectorAll('.target')].map(t => t.object3D);
+        const hit = ray.intersectObjects(meshes, true)[0];
+        let obj = hit && hit.object;
+        while (obj && !obj.el) obj = obj.parent;
+        if (obj) this.hit(obj.el); else missSound();
+      });
+    });
+    this.el.addEventListener('enter-vr', unlockAudio);
+  },
+  hit(el) {
+    const target = el.components.target;
+    if (!target || target.grow < 0.3) return false;
+    this.score++;
+    document.querySelector('#score').setAttribute('value', 'SCORE  ' + this.score);
+    hitSound();
+    target.respawn();
+    return true;
+  }
+});
+
+// ---------- Trigger shooting + haptics ----------
+AFRAME.registerComponent('shooter', {
+  schema: { hand: { type: 'string' } },
+  init() {
+    this.el.addEventListener('triggerdown', () => {
+      unlockAudio();
+      const ray = this.el.components.raycaster;
+      if (!ray) return;
+      ray.checkIntersections();
+      const el = ray.intersectedEls[0];
+      if (el && this.el.sceneEl.components.game.hit(el)) this.buzz(0.8, 80);
+      else { missSound(); this.buzz(0.2, 30); }
+    });
+  },
+  buzz(strength, ms) {
+    const session = this.el.sceneEl.xrSession;
+    if (!session) return;
+    for (const src of session.inputSources) {
+      if (src.handedness === this.data.hand) {
+        src.gamepad?.hapticActuators?.[0]?.pulse(strength, ms);
+      }
+    }
+  }
+});
+</script>
+</head>
+<body>
+<a-scene game
+  renderer="antialias: true; colorManagement: true; foveationLevel: 1"
+  webxr="requiredFeatures: local-floor"
+  xr-mode-ui="XRMode: vr"
+  background="color: #050816"
+  fog="type: linear; color: #050816; near: 8; far: 30">
+
+  <a-entity neon-grid></a-entity>
+  <a-plane rotation="-90 0 0" width="60" height="60" material="shader: flat; color: #070d22"></a-plane>
+
+  <!-- Floating scoreboard -->
+  <a-entity position="0 2.95 -4">
+    <a-plane width="2.2" height="0.55" material="shader: flat; color: #0b1638; opacity: 0.85"></a-plane>
+    <a-plane width="2.2" height="0.025" position="0 -0.29 0" material="shader: flat; color: #35f2ff"></a-plane>
+    <a-text id="score" value="SCORE  0" align="center" width="5" color="#eaffff" position="0 0 0.02"></a-text>
+  </a-entity>
+
+  <a-entity camera look-controls position="0 1.6 0"></a-entity>
+
+  <!-- Touch Plus controllers -->
+  <a-entity laser-controls="hand: left" shooter="hand: left"
+    raycaster="objects: .target; far: 30; lineColor: #35f2ff; lineOpacity: 0.8"></a-entity>
+  <a-entity laser-controls="hand: right" shooter="hand: right"
+    raycaster="objects: .target; far: 30; lineColor: #ff3d9a; lineOpacity: 0.8"></a-entity>
+</a-scene>
+</body>
+</html>
